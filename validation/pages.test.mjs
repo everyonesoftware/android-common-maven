@@ -2,13 +2,14 @@ import assert from 'node:assert/strict';
 import childProcess from 'node:child_process';
 import {createHash} from 'node:crypto';
 import {readFileSync} from 'node:fs';
-import {mkdir, mkdtemp, readFile, rm, writeFile} from 'node:fs/promises';
+import {lstat, mkdir, mkdtemp, readFile, rm, writeFile} from 'node:fs/promises';
 import {createServer} from 'node:http';
 import {syncBuiltinESMExports} from 'node:module';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {test} from 'node:test';
 import {publishToRelease, stageSite, validateManifest, verifySite} from '../scripts/maven.mjs';
+import {metadata, transferAt} from './fixtures.mjs';
 
 const repo = 'repos/everyonesoftware/android-common-maven';
 const sourceSha = '3'.repeat(40);
@@ -20,11 +21,14 @@ const current = [...base, 'apk-transfer'];
 const versions = ['0.1.4', '0.1.14', '0.1.15'];
 const json = value => Buffer.from(JSON.stringify(value));
 
-function releaseFixture(version, modules) {
-    const files = new Map(modules.flatMap(module => ['.aar', '.pom', '.module', '-sources.jar', '-javadoc.jar'].map(suffix => {
-        const name = `${module}-${version}${suffix}`;
-        return [name, Buffer.from(name)];
-    })));
+function releaseFixture(version, modules, transfer = modules.includes('apk-transfer') ? transferAt(version) : {}) {
+    const files = new Map(modules.flatMap(module => {
+        const descriptors = metadata(module, version, module === 'updates-ui' ? transfer : {});
+        return ['.aar', '.pom', '.module', '-sources.jar', '-javadoc.jar'].map(suffix => {
+            const name = `${module}-${version}${suffix}`;
+            return [name, Buffer.from(descriptors[suffix] ?? name)];
+        });
+    }));
     const manifest = {schema: 1, version, sourceSha, files: Object.fromEntries([...files].map(([name, bytes]) => [name, hash(bytes)]))};
     return {version, files, manifest};
 }
@@ -147,6 +151,43 @@ test('never expands an already published two-coordinate release', async t => {
         await mkdir(dir, {recursive: true});
         await writeFile(join(dir, name), bytes);
     }
-    // The mock accepts only read calls. Expanding the manifest is a conflict, not an upload.
-    await assert.rejects(publishToRelease(root, version, sourceSha), /Conflicting existing asset: maven-manifest\.json/);
+    // The mock accepts only read calls. Changing published metadata is a conflict, not an upload.
+    await assert.rejects(publishToRelease(root, version, sourceSha), /Conflicting existing asset: updates-ui-0\.1\.14\.pom/);
+});
+
+test('rejects a truncated release before writing any Pages files', async t => {
+    const version = '0.1.15';
+    mockGitHub(t, [releaseFixture('0.1.14', base), releaseFixture(version, base, transferAt(version))]);
+    const site = join(await scratch(t), 'site');
+    await assert.rejects(stageSite(site), /Missing.*apk-transfer/);
+    await assert.rejects(lstat(site), /ENOENT/);
+});
+
+test('rejects a truncated candidate before making any GitHub API calls', async t => {
+    const version = '0.1.15';
+    const {files} = releaseFixture(version, base, transferAt(version));
+    const mock = t.mock.method(childProcess, 'execFileSync', () => assert.fail('GitHub must not be called'));
+    syncBuiltinESMExports();
+    t.after(() => {
+        t.mock.restoreAll();
+        syncBuiltinESMExports();
+    });
+    const root = await scratch(t);
+    for (const [name, bytes] of files) {
+        const module = name.slice(0, name.indexOf(`-${version}`));
+        const dir = join(root, 'net/everyonesoftware/android', module, version);
+        await mkdir(dir, {recursive: true});
+        await writeFile(join(dir, name), bytes);
+    }
+    await assert.rejects(publishToRelease(root, version, sourceSha), /Missing.*apk-transfer/);
+    assert.equal(mock.mock.callCount(), 0);
+});
+
+test('rejects an empty transfer asset even if its manifest and GitHub digests match', async t => {
+    const fixture = releaseFixture('0.1.15', current);
+    const name = 'apk-transfer-0.1.15.aar';
+    fixture.files.set(name, Buffer.alloc(0));
+    fixture.manifest.files[name] = hash(fixture.files.get(name));
+    mockGitHub(t, [fixture]);
+    await assert.rejects(stageSite(await scratch(t)), /Empty.*apk-transfer-0\.1\.15\.aar/);
 });

@@ -4,6 +4,7 @@ import {lstat, mkdir, mkdtemp, readFile, rm, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {dirname, join} from 'node:path';
 import {pathToFileURL} from 'node:url';
+import {validateRuntimePayload} from './runtime-metadata.mjs';
 
 const repo = 'everyonesoftware/android-common-maven';
 const group = 'net/everyonesoftware/android';
@@ -45,13 +46,14 @@ export async function makePublication(root, version, sourceSha) {
     });
     if (transfer && !transfer.isDirectory()) throw new Error(`Invalid Maven candidate directory: ${transferModule}`);
     const modules = transfer ? currentModules : baseModules;
-    const entries = await Promise.all(filesFor(version, modules).map(async ({name, key}) => {
+    const payload = new Map(await Promise.all(filesFor(version, modules).map(async ({name, key}) => {
         const bytes = await readFile(join(root, key));
         if (!bytes.length) throw new Error(`Empty Maven candidate file: ${name}`);
         return [name, bytes];
-    }));
-    const manifest = {schema: 1, version, sourceSha, files: Object.fromEntries(entries.map(([name, bytes]) => [name, hash(bytes)]))};
-    return new Map([...entries, [manifestName, Buffer.from(JSON.stringify(manifest, null, 2) + '\n')]]);
+    })));
+    validateRuntimePayload(payload, version);
+    const manifest = {schema: 1, version, sourceSha, files: Object.fromEntries([...payload].map(([name, bytes]) => [name, hash(bytes)]))};
+    return payload.set(manifestName, Buffer.from(JSON.stringify(manifest, null, 2) + '\n'));
 }
 
 const rawApi = (...args) => execFileSync('gh', ['api', ...args], {timeout: 60000, windowsHide: true, maxBuffer: 64 * 1024 * 1024});
@@ -113,7 +115,7 @@ export async function stageSite(output) {
     const selected = releases().filter(release => !release.draft && !release.prerelease && /^maven-v0\.1\.[1-9]\d*$/.test(release.tag_name));
     if (!selected.length) throw new Error('No Maven releases to deploy.');
     let size = 0;
-    const versions = [];
+    const verified = [];
     for (const release of selected) {
         const version = release.tag_name.slice('maven-v'.length);
         const index = assetIndex(assetsFor(release.id));
@@ -122,17 +124,27 @@ export async function stageSite(output) {
         const manifest = JSON.parse(await assetBytes(marker));
         const list = validateManifest(manifest, version);
         if (index.size !== list.length + 1) throw new Error(`Incomplete release ${version}.`);
-        for (const {name, key} of list) {
+        const metadata = new Map();
+        for (const {name} of list) {
             const asset = index.get(name);
             if (!asset || asset.digest !== `sha256:${manifest.files[name]}`) throw new Error(`Maven manifest mismatch: ${name}`);
+            if (!Number.isSafeInteger(asset.size) || asset.size <= 0) throw new Error(`Empty or invalid Maven release asset: ${name}`);
             size += asset.size;
             if (size > 900 * 1024 * 1024) throw new Error('Maven mirror exceeds its 900 MiB Pages safety budget.');
-            const bytes = await assetBytes(asset);
+            if (/\.(pom|module)$/.test(name)) metadata.set(name, await assetBytes(asset));
+        }
+        validateRuntimePayload(metadata, version);
+        verified.push({manifest, list, index, metadata});
+    }
+    const versions = [];
+    for (const {manifest, list, index, metadata} of verified) {
+        for (const {name, key} of list) {
+            const bytes = metadata.get(name) ?? await assetBytes(index.get(name));
             const file = join(output, 'maven2', key);
             await mkdir(dirname(file), {recursive: true});
             await writeFile(file, bytes, {flag: 'wx'});
         }
-        versions.push({version, sourceSha: manifest.sourceSha, files: manifest.files});
+        versions.push({version: manifest.version, sourceSha: manifest.sourceSha, files: manifest.files});
     }
     await writeFile(join(output, 'versions.json'), JSON.stringify(versions, null, 2) + '\n', {flag: 'wx'});
     await writeFile(join(output, 'index.html'), '<!doctype html><title>Android Common Maven mirror</title><h1>Android Common Maven mirror</h1><p>Use the <code>maven2/</code> repository path and pin an exact version.</p><p><a href="versions.json">Verified versions</a></p>', {flag: 'wx'});
