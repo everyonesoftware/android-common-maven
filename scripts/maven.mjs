@@ -1,37 +1,51 @@
 import {createHash} from 'node:crypto';
 import {execFileSync} from 'node:child_process';
-import {mkdir, mkdtemp, readFile, rm, writeFile} from 'node:fs/promises';
+import {lstat, mkdir, mkdtemp, readFile, rm, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {dirname, join} from 'node:path';
 import {pathToFileURL} from 'node:url';
 
 const repo = 'everyonesoftware/android-common-maven';
 const group = 'net/everyonesoftware/android';
-const modules = ['launcher-icons', 'updates-ui'];
+const baseModules = ['launcher-icons', 'updates-ui'];
+const transferModule = 'apk-transfer';
+const currentModules = [...baseModules, transferModule];
+const readableInventories = [['updates-ui'], baseModules, currentModules];
 const extensions = ['.aar', '.pom', '.module', '-sources.jar', '-javadoc.jar'];
 const versionPattern = /^0\.1\.[1-9]\d*$/;
 const shaPattern = /^[a-f0-9]{40}$/;
 const hash = data => createHash('sha256').update(data).digest('hex');
 const manifestName = 'maven-manifest.json';
-const filesFor = version => modules.flatMap(module => extensions.map(extension => ({
-    name: `${module}-${version}${extension}`, key: `${group}/${module}/${version}/${module}-${version}${extension}`,
+const coordinatePath = (module, version) => `${group}/${module}/${version}`;
+const filesFor = (version, modules) => modules.flatMap(module => extensions.map(extension => ({
+    name: `${module}-${version}${extension}`, key: `${coordinatePath(module, version)}/${module}-${version}${extension}`,
 })));
 
 export function validateManifest(manifest, version) {
     if (!versionPattern.test(version) || manifest?.schema !== 1 || manifest.version !== version || !shaPattern.test(manifest.sourceSha)) {
         throw new Error('Invalid Android Common Maven manifest.');
     }
-    const files = filesFor(version);
-    if (!manifest.files || Object.keys(manifest.files).length !== files.length ||
-        files.some(({name}) => !/^[a-f0-9]{64}$/.test(manifest.files[name] ?? ''))) {
-        throw new Error(`Invalid Maven file inventory for ${version}.`);
+    const entries = Object.entries(manifest.files ?? {});
+    const inventory = new Map(entries);
+    for (const modules of readableInventories) {
+        const files = filesFor(version, modules);
+        if (inventory.size === files.length && files.every(({name}) => {
+            const digest = inventory.get(name);
+            return typeof digest === 'string' && /^[a-f0-9]{64}$/.test(digest);
+        })) return files;
     }
-    return files;
+    throw new Error(`Invalid Maven file inventory for ${version}.`);
 }
 
 export async function makePublication(root, version, sourceSha) {
     if (!versionPattern.test(version) || !shaPattern.test(sourceSha)) throw new Error('Invalid release version or source SHA.');
-    const entries = await Promise.all(filesFor(version).map(async ({name, key}) => {
+    const transfer = await lstat(join(root, coordinatePath(transferModule, version))).catch(error => {
+        if (error.code !== 'ENOENT') throw error;
+        return null;
+    });
+    if (transfer && !transfer.isDirectory()) throw new Error(`Invalid Maven candidate directory: ${transferModule}`);
+    const modules = transfer ? currentModules : baseModules;
+    const entries = await Promise.all(filesFor(version, modules).map(async ({name, key}) => {
         const bytes = await readFile(join(root, key));
         if (!bytes.length) throw new Error(`Empty Maven candidate file: ${name}`);
         return [name, bytes];
@@ -103,9 +117,11 @@ export async function stageSite(output) {
     for (const release of selected) {
         const version = release.tag_name.slice('maven-v'.length);
         const index = assetIndex(assetsFor(release.id));
-        if (index.size !== filesFor(version).length + 1 || !index.has(manifestName)) throw new Error(`Incomplete release ${version}.`);
-        const manifest = JSON.parse(await assetBytes(index.get(manifestName)));
+        const marker = index.get(manifestName);
+        if (!marker) throw new Error(`Incomplete release ${version}.`);
+        const manifest = JSON.parse(await assetBytes(marker));
         const list = validateManifest(manifest, version);
+        if (index.size !== list.length + 1) throw new Error(`Incomplete release ${version}.`);
         for (const {name, key} of list) {
             const asset = index.get(name);
             if (!asset || asset.digest !== `sha256:${manifest.files[name]}`) throw new Error(`Maven manifest mismatch: ${name}`);
